@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Flappy Solar – Challenge Mode</title>
+<style>
+  :root{
+    --sky:#bfe7ff; --ground:#6dbb5a; --sun:#ffc83d; --tube:#7fd1ff;
+    --text:#0b2239; --btn:#ffb347; --btn2:#ff9a3d; --shadow:rgba(0,0,0,.2);
+  }
+  html,body{margin:0;height:100%;background:#111;font-family:system-ui,Segoe UI,Inter,Arial;}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100%;}
+  canvas{background:var(--sky); border-radius:18px; box-shadow:0 12px 30px var(--shadow);}
+  .overlay{position:fixed;inset:0;display:grid;place-items:center;background:#0008;transition:opacity .25s ease;}
+  .card{background:#1b1f2a; color:#f6f6f6; padding:22px 24px; border-radius:14px; width:min(92vw,520px);
+        text-align:center; box-shadow:0 10px 30px var(--shadow);}
+  .title{font-weight:800; font-size:28px; letter-spacing:.5px; margin:6px 0 2px;}
+  .sub{opacity:.8; margin:0 0 14px;}
+  .btn{display:inline-block; padding:12px 22px; border-radius:10px; background:linear-gradient(180deg,var(--btn),var(--btn2));
+       color:#1a1307; font-weight:800; letter-spacing:.3px; cursor:pointer; user-select:none; border:none; font-size:18px;}
+  .small{font-size:12px; opacity:.75; margin-top:10px;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="480" height="720" aria-label="Flappy Solar"></canvas></div>
+
+<!-- Overlays -->
+<div id="loading" class="overlay" role="dialog" aria-live="polite">
+  <div class="card">
+    <div class="title">Made By Winners</div>
+    <p class="sub">Loading sunshine…</p>
+    <div class="small">Tap / Space / ↑ to jump</div>
+  </div>
+</div>
+
+<div id="menu" class="overlay" style="opacity:0; pointer-events:none">
+  <div class="card">
+    <div class="title">Flappy Solar – Challenge Mode</div>
+    <p class="sub">Avoid moving clouds, beat wind gusts, grab sun coins!</p>
+    <button id="playBtn" class="btn">▶ Play</button>
+    <div class="small">Best score is saved on this device</div>
+  </div>
+</div>
+
+<div id="gameover" class="overlay" style="opacity:0; pointer-events:none">
+  <div class="card">
+    <div class="title">Game Over</div>
+    <p id="finalScore" class="sub">Score: 0</p>
+    <button id="againBtn" class="btn">↻ Play Again</button>
+    <div class="small">Solar fact: Solar pumps cut fuel costs by ~90%.</div>
+  </div>
+</div>
+
+<script type="text/javascript">
+(() => {
+  "use strict";
+
+  // ---------- Canvas & DPI ----------
+  const CANVAS_W = 480;
+  const CANVAS_H = 720;
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+
+  function fitDPR() {
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    canvas.style.width = CANVAS_W + "px";
+    canvas.style.height = CANVAS_H + "px";
+    canvas.width = Math.floor(CANVAS_W * dpr);
+    canvas.height = Math.floor(CANVAS_H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  fitDPR();
+  window.addEventListener("resize", fitDPR);
+
+  // ---------- Game State ----------
+  let state = "loading"; // loading, menu, play, over
+  const loadingEl = document.getElementById("loading");
+  const menuEl = document.getElementById("menu");
+  const overEl = document.getElementById("gameover");
+  const finalScoreEl = document.getElementById("finalScore");
+  const playBtn = document.getElementById("playBtn");
+  const againBtn = document.getElementById("againBtn");
+
+  playBtn.onclick = () => startGame();
+  againBtn.onclick = () => startGame();
+
+  // ---------- CONFIG ----------
+  const GROUND_Y = 650;
+  const GRAV = 0.45;
+  const JUMP = -8;
+  const SPEED_START = 3.7;
+  const SPEED_MAX = 6.6;
+  const GAP_START = 145;
+  const GAP_MIN = 110;
+  const SPAWN_FRAMES_START = 92;
+  const SPAWN_FRAMES_MIN = 64;
+
+  // Challenge frequencies (lower sec = more frequent)
+  const WIND_EVERY_SEC = 12;       // try wind roughly every N seconds
+  const BLACKOUT_EVERY_SEC = 18;   // dim screen every N seconds
+  const MOVING_PIPE_CHANCE = 0.45; // 45% of pipes will move
+  const MICRO_GAP_CHANCE = 0.18;   // 18% spawn with smaller gap
+  const COIN_CHANCE = 0.5;         // half the pipes have a coin
+
+  // ---------- Entities ----------
+  const player = { x: 120, y: 360, r: 16, vy: 0 };
+  let pipes = [];  // {x, gapY, baseY, gap, scored, moveAmp, moveFreq, t0}
+  let coins = [];  // {x, y, taken}
+  let t = 0;
+  let score = 0;
+  let best = Number(localStorage.getItem("flappy_best") || 0);
+
+  // Dynamic difficulty
+  let speed, gap, spawnEvery;
+
+  function reset() {
+    player.x = 120;
+    player.y = 360;
+    player.vy = 0;
+    pipes = [];
+    coins = [];
+    t = 0;
+    score = 0;
+    speed = SPEED_START;
+    gap = GAP_START;
+    spawnEvery = SPAWN_FRAMES_START;
+    wind.active = false;
+    blackout.active = false;
+  }
+
+  // ---------- Challenges ----------
+  const wind = { active: false, dir: 0, until: 0 };
+  const blackout = { active: false, until: 0, alpha: 0.55 };
+
+  // ---------- Helpers ----------
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function chance(p) { return Math.random() < p; }
+  function circleRectCollide(cx, cy, cr, rx, ry, rw, rh) {
+    const nx = Math.max(rx, Math.min(cx, rx + rw));
+    const ny = Math.max(ry, Math.min(cy, ry + rh));
+    const dx = cx - nx;
+    const dy = cy - ny;
+    return dx * dx + dy * dy < cr * cr;
+  }
+  function dist(a, b, c, d) {
+    const dx = a - c;
+    const dy = b - d;
+    return Math.hypot(dx, dy);
+  }
+  function show(el) { el.style.opacity = 1; el.style.pointerEvents = "auto"; }
+  function hide(el) { el.style.opacity = 0; el.style.pointerEvents = "none"; }
+
+  // ---------- Input ----------
+  function flap() { if (state === "play") { player.vy = JUMP; } }
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.code === "ArrowUp") flap();
+  });
+  window.addEventListener("pointerdown", flap);
+
+  // ---------- Screen Flow ----------
+  setTimeout(() => { state = "menu"; hide(loadingEl); show(menuEl); }, 800);
+
+  function startGame() {
+    reset();
+    state = "play";
+    hide(menuEl);
+    hide(overEl);
+  }
+
+  function gameOver() {
+    state = "over";
+    best = Math.max(best, score);
+    localStorage.setItem("flappy_best", String(best));
+    finalScoreEl.textContent = `Score: ${score}  •  Best: ${best}`;
+    show(overEl);
+  }
+
+  // ---------- Drawing ----------
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
+    g.addColorStop(0, "#bfe7ff");
+    g.addColorStop(1, "#97d5ff");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+    // sun
+    ctx.fillStyle = "#ffc83d";
+    ctx.beginPath();
+    ctx.arc(420, 90, 40, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ground
+    ctx.fillStyle = "#6dbb5a";
+    ctx.fillRect(0, GROUND_Y, CANVAS_W, CANVAS_H - GROUND_Y);
+
+    // simple solar panel prop
+    ctx.save();
+    ctx.translate(360, GROUND_Y - 20);
+    ctx.fillStyle = "#2b6aa7";
+    ctx.fillRect(-35, -20, 70, 20);
+    ctx.fillStyle = "rgba(255,255,255,.5)";
+    for (let i = 0; i < 3; i++) { ctx.fillRect(-33 + i * 22, -18, 18, 16); }
+    ctx.restore();
+  }
+
+  function drawPlayer() {
+    // sun body
+    ctx.fillStyle = "#ffd54f";
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+    ctx.fill();
+    // face
+    ctx.fillStyle = "#0b2239";
+    ctx.beginPath(); ctx.arc(player.x - 6, player.y - 3, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(player.x + 6, player.y - 3, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillRect(player.x - 6, player.y + 5, 12, 2);
+    // panel “wings”
+    ctx.fillStyle = "#2b6aa7";
+    ctx.fillRect(player.x - 34, player.y - 6, 18, 12);
+    ctx.fillRect(player.x + 16, player.y - 6, 18, 12);
+  }
+
+  function drawPipes() {
+    ctx.fillStyle = "#7fd1ff";
+    pipes.forEach((p) => {
+      const topH = (p.gapY - p.gap / 2);
+      const botY = (p.gapY + p.gap / 2);
+      ctx.fillRect(p.x, 0, 60, topH);
+      ctx.fillRect(p.x, botY, 60, GROUND_Y - botY);
+      ctx.strokeStyle = "rgba(0,0,0,.15)";
+      ctx.strokeRect(p.x, 0, 60, topH);
+      ctx.strokeRect(p.x, botY, 60, GROUND_Y - botY);
+    });
+  }
+
+  function drawCoins() {
+    coins.forEach((c) => {
+      if (c.taken) return;
+      const g = ctx.createRadialGradient(c.x, c.y, 1, c.x, c.y, 10);
+      g.addColorStop(0, "#ffe27a"); g.addColorStop(1, "#ffc83d");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(c.x, c.y, 8, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "rgba(255,255,255,.7)";
+      ctx.fillRect(c.x - 1, c.y - 5, 2, 10);
+    });
+  }
+
+  function drawHUD() {
+    ctx.fillStyle = "rgba(0,0,0,.55)";
+    ctx.fillRect(12, 12, 200, 38);
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 22px system-ui,Arial";
+    ctx.fillText(`Score: ${score}`, 20, 38);
+  }
+
+  function drawWind() {
+    if (!wind.active) return;
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "#ffffff";
+    for (let i = 0; i < 6; i++) {
+      const y = 140 + i * 80 + Math.sin((t + i * 7) * 0.2) * 8;
+      const len = 110 + (i % 2) * 40;
+      const x = wind.dir > 0 ? 40 : CANVAS_W - len - 40;
+      ctx.fillRect(x, y, len, 6);
+    }
+    ctx.restore();
+  }
+
+  function drawBlackout() {
+    if (!blackout.active) return;
+    ctx.save();
+    ctx.fillStyle = `rgba(0,0,0,${blackout.alpha})`;
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+    ctx.restore();
+  }
+
+  // ---------- Loop ----------
+  function tick() {
+    window.requestAnimationFrame(tick);
+
+    // Always draw background
+    drawBackground();
+
+    if (state !== "play") {
+      if (state === "over") { drawHUD(); }
+      return;
+    }
+
+    // Difficulty ramp ~3s
+    if (t % 180 === 0) {
+      speed = Math.min(SPEED_MAX, speed + 0.2);
+      gap = Math.max(GAP_MIN, gap - 2);
+      spawnEvery = Math.max(SPAWN_FRAMES_MIN, spawnEvery - 2);
+    }
+
+    // Random events: wind & blackout
+    if (!wind.active && t % Math.round(WIND_EVERY_SEC * 60) === 0) {
+      if (chance(0.7)) {
+        wind.active = true;
+        wind.dir = Math.random() < 0.5 ? -1 : 1;
+        wind.until = t + Math.round(rnd(120, 220)); // 2–3.6s
+      }
+    }
+    if (wind.active) {
+      player.x += 0.8 * wind.dir; // push sideways
+
+      // 🛑 Keep player within screen bounds
+      const margin = 20;
+      const minX = margin;
+      const maxX = CANVAS_W - margin;
+      if (player.x < minX) player.x = minX;
+      if (player.x > maxX) player.x = maxX;
+
+      if (t > wind.until) wind.active = false;
+    }
+
+    if (!blackout.active && t % Math.round(BLACKOUT_EVERY_SEC * 60) === 0) {
+      if (chance(0.6)) {
+        blackout.active = true;
+        blackout.until = t + Math.round(rnd(120, 200)); // 2–3.3s
+      }
+    }
+    if (blackout.active && t > blackout.until) blackout.active = false;
+
+    // Physics
+    t += 1;
+    player.vy += GRAV;
+    player.y += player.vy;
+
+    // Spawn pipes faster with variants
+    if (t % Math.floor(spawnEvery) === 0) {
+      const moving = chance(MOVING_PIPE_CHANCE);
+      const micro = chance(MICRO_GAP_CHANCE);
+      const thisGap = micro ? Math.max(95, gap - 12) : gap;
+      const baseY = Math.floor(rnd(160, GROUND_Y - 160));
+      pipes.push({
+        x: 520,
+        gapY: baseY,
+        baseY: baseY,
+        gap: thisGap,
+        scored: false,
+        moveAmp: moving ? rnd(18, 36) : 0,
+        moveFreq: moving ? rnd(0.02, 0.035) : 0,
+        t0: t
+      });
+
+      // Coin in the gap?
+      if (chance(COIN_CHANCE)) {
+        coins.push({ x: 520 + 80, y: baseY + rnd(-thisGap * 0.25, thisGap * 0.25), taken: false });
+      }
+    }
+
+    // Move pipes & coins, scoring & collisions
+    for (let i = 0; i < pipes.length; i++) {
+      const p = pipes[i];
+      if (p.moveAmp) {
+        p.gapY = p.baseY + Math.sin((t - p.t0) * p.moveFreq) * p.moveAmp;
+      }
+      p.x -= speed;
+
+      if (!p.scored && p.x + 60 < player.x - player.r) {
+        p.scored = true;
+        score += 1;
+      }
+
+      if (
+        circleRectCollide(player.x, player.y, player.r, p.x, 0, 60, p.gapY - p.gap / 2) ||
+        circleRectCollide(player.x, player.y, player.r, p.x, p.gapY + p.gap / 2, 60, GROUND_Y - (p.gapY + p.gap / 2))
+      ) {
+        gameOver();
+        return;
+      }
+    }
+    if (pipes.length && pipes[0].x < -90) pipes.shift();
+
+    // Coins
+    for (let c = 0; c < coins.length; c++) {
+      const coin = coins[c];
+      coin.x -= speed;
+      if (!coin.taken && dist(player.x, player.y, coin.x, coin.y) < player.r + 8) {
+        coin.taken = true;
+        score += 3;
+      }
+    }
+    while (coins.length && coins[0].x < -40) coins.shift();
+
+    // Bounds
+    if (player.y + player.r > GROUND_Y || player.y - player.r < 0) {
+      gameOver();
+      return;
+    }
+
+    // Draw world
+    drawPipes();
+    drawCoins();
+    drawPlayer();
+    drawHUD();
+    drawWind();
+    drawBlackout();
+  }
+  tick();
+
+  // Start flow
+  setTimeout(() => { hide(loadingEl); show(menuEl); state = "menu"; }, 800);
+})();
+</script>
+</body>
+</html>
